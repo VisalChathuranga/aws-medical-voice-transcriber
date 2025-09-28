@@ -1,11 +1,13 @@
-import os, re, uuid, json, time
+import os, re, uuid, json, time, mimetypes
 from typing import Dict, List, Tuple, Optional
+
 import boto3
 import requests
+from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
+from boto3.s3.transfer import TransferConfig, S3Transfer
 from pydub import AudioSegment
-from botocore.config import Config
-from boto3.s3.transfer import TransferConfig as S3TransferConfig
+
 from .settings import settings
 
 AUDIO_EXTS = {".mp3", ".mp4", ".m4a", ".wav", ".flac", ".ogg", ".amr", ".webm", ".wma"}
@@ -23,26 +25,14 @@ MEDICAL_SPECIALTIES = {
 
 def aws_clients():
     """
-    Create accelerated S3 client (if bucket acceleration is enabled)
-    and a Transcribe client in the same region.
+    Build S3 & Transcribe clients.
+    - If s3_accelerate=True we talk to the accelerate endpoint automatically.
     """
-    cfg = Config(
-        region_name=settings.region,
-        max_pool_connections=64,
-        retries={"max_attempts": 5, "mode": "standard"},
-        s3={"use_accelerate_endpoint": True},  # works even if accel is off (SDK falls back)
-    )
+    s3_cfg = {"use_accelerate_endpoint": settings.s3_accelerate}
     session = boto3.Session(region_name=settings.region)
-    s3 = session.client("s3", config=cfg)
-    transcribe = session.client("transcribe", config=cfg)
+    s3 = session.client("s3", config=BotoConfig(s3=s3_cfg))
+    transcribe = session.client("transcribe")  # Medical & standard share this
     return s3, transcribe
-
-S3_TRANSFER_CFG = S3TransferConfig(
-    multipart_threshold=8 * 1024 * 1024,  # 8 MB
-    multipart_chunksize=8 * 1024 * 1024,
-    max_concurrency=16,
-    use_threads=True,
-)
 
 # ---------- Helpers ----------
 
@@ -56,36 +46,81 @@ def ensure_bucket(s3, bucket: str, region: str):
         if region == "us-east-1":
             s3.create_bucket(Bucket=bucket)
         else:
-            s3.create_bucket(
-                Bucket=bucket,
-                CreateBucketConfiguration={"LocationConstraint": region},
-            )
+            s3.create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": region})
         s3.get_waiter("bucket_exists").wait(Bucket=bucket)
 
+def ensure_acceleration(s3, bucket: str):
+    """
+    One-time enable S3 Transfer Acceleration on the bucket.
+    Safe to call repeatedly.
+    """
+    if not settings.s3_enable_accelerate_if_needed:
+        return
+    try:
+        conf = s3.get_bucket_accelerate_configuration(Bucket=bucket)
+        status = conf.get("Status")
+        if status != "Enabled":
+            s3.put_bucket_accelerate_configuration(
+                Bucket=bucket,
+                AccelerateConfiguration={"Status": "Enabled"}
+            )
+    except ClientError as e:
+        # Not fatal—user may lack permission or bucket name may be incompatible for accel.
+        # We just proceed without acceleration in that case.
+        print(f"[warn] Could not enable acceleration: {e}")
+
+def _transfer_config() -> TransferConfig:
+    return TransferConfig(
+        multipart_threshold=settings.s3_multipart_threshold_mb * 1024 * 1024,
+        multipart_chunksize=settings.s3_multipart_chunksize_mb * 1024 * 1024,
+        max_concurrency=settings.s3_max_concurrency,
+        use_threads=True,
+    )
+
 def upload_file_to_s3(s3, local_path: str, bucket: str, key: str):
-    s3.upload_file(local_path, bucket, key, Config=S3_TRANSFER_CFG)
+    """
+    High-throughput multipart upload with TransferConfig & acceleration (if enabled).
+    """
+    transfer = S3Transfer(client=s3, config=_transfer_config())
+    content_type, _ = mimetypes.guess_type(local_path)
+    extra = {"ContentType": content_type or "application/octet-stream"}
+    transfer.upload_file(local_path, bucket, key, extra_args=extra)
     return f"s3://{bucket}/{key}"
 
-# ---------- Convert to MP3 ----------
+# ---------- Audio conversion ----------
 
 def to_mp3(src_path: str, dest_dir: str) -> str:
+    """
+    Convert source audio to a small, speech-optimized MP3 (mono/16kHz/64k).
+    Greatly reduces upload time & speeds Transcribe ingestion.
+    If force_reencode=False and file is already close to target, we can skip.
+    """
     base = os.path.splitext(os.path.basename(src_path))[0]
     mp3_path = os.path.join(dest_dir, f"{base}.mp3")
     os.makedirs(dest_dir, exist_ok=True)
+
+    # Quick path: skip re-encode if allowed and already .mp3
+    if not settings.force_reencode and src_path.lower().endswith(".mp3"):
+        return src_path
+
     audio = AudioSegment.from_file(src_path)
-    audio.export(mp3_path, format="mp3", bitrate="128k")
+    # Downmix + resample
+    audio = audio.set_channels(settings.target_channels).set_frame_rate(settings.target_sample_rate)
+    # Export smaller MP3
+    audio.export(mp3_path, format="mp3", bitrate=settings.target_bitrate)
     return mp3_path
 
 # ---------- Transcribe ----------
 
 def start_job(transcribe, media_s3_uri: str, safe_base: str) -> Tuple[str, str]:
+    """Start Medical or regular job. Returns (job_name, service)."""
     if settings.use_medical:
         job_name = f"vt_med_{safe_base}_{uuid.uuid4().hex[:8]}"
         args = {
             "MedicalTranscriptionJobName": job_name,
-            "LanguageCode": "en-US",
+            "LanguageCode": "en-US",  # Medical requires en-US
             "Media": {"MediaFileUri": media_s3_uri},
-            "OutputBucketName": settings.bucket,
+            "OutputBucketName": settings.bucket,                # write JSON to S3 (faster retrieval)
             "OutputKey": f"transcripts/{safe_base}/medical/",
             "Settings": {
                 "ShowSpeakerLabels": not settings.channel_identification,
@@ -110,10 +145,12 @@ def start_job(transcribe, media_s3_uri: str, safe_base: str) -> Tuple[str, str]:
                 "MaxSpeakerLabels": max(2, settings.max_speakers),
             },
         }
+        # If you know the language, set it and avoid IdentifyLanguage to shave some time
         if settings.language and settings.language.lower() != "auto":
             args["LanguageCode"] = settings.language
         else:
             args["IdentifyLanguage"] = True
+
         transcribe.start_transcription_job(**args)
         return job_name, "transcribe"
 
@@ -132,7 +169,7 @@ def wait_for_job(transcribe, job_name: str, service: str, poll_sec: int = 10, ti
         time.sleep(poll_sec)
     raise TimeoutError(f"Job timed out: {job_name}")
 
-# ---------- Download transcript ----------
+# ---------- Download transcript (S3 or HTTPS) ----------
 
 def download_transcript(s3, url: str, dest_path: str):
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
@@ -141,6 +178,7 @@ def download_transcript(s3, url: str, dest_path: str):
         obj = s3.get_object(Bucket=bucket, Key=key)
         body = obj["Body"].read()
     elif "amazonaws.com" in url:
+        # Signed S3 URL – route back through S3 SDK for speed & stability in VPCs
         from urllib.parse import urlparse
         parsed = urlparse(url)
         parts = parsed.path.lstrip("/").split("/", 1)
@@ -154,7 +192,7 @@ def download_transcript(s3, url: str, dest_path: str):
     with open(dest_path, "wb") as f:
         f.write(body)
 
-# ---------- Formatting ----------
+# ---------- Formatting (Speaker turns) ----------
 
 def build_speaker_map(speaker_labels: dict) -> Dict[str, str]:
     ts_to_spk: Dict[str, str] = {}
@@ -193,7 +231,8 @@ def pretty_turns(results: dict) -> List[dict]:
     spk_index: Dict[str, int] = {}
 
     def spk_name(lbl: Optional[str]) -> Optional[str]:
-        if lbl is None: return None
+        if lbl is None:
+            return None
         if lbl not in spk_index:
             spk_index[lbl] = len(spk_index) + 1
         return f"Speaker {spk_index[lbl]}"
@@ -238,18 +277,24 @@ def write_txt(turns: List[dict], out_path: str, doc_conf: float):
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
-# ---------- Orchestration ----------
+# ---------- Orchestration for one uploaded file ----------
 
 def transcribe_uploaded(local_path: str) -> Tuple[str, str, str, List[dict], float]:
     s3, transcribe = aws_clients()
     ensure_bucket(s3, settings.bucket, settings.region)
+    if settings.s3_accelerate:
+        ensure_acceleration(s3, settings.bucket)
 
+    # 1) Convert to small MP3
     mp3_path = to_mp3(local_path, settings.local_audio_dir)
+
+    # 2) Upload (accelerated + multipart)
     base = os.path.basename(mp3_path)
     safe_base = sanitize_job_name(os.path.splitext(base)[0])
     key = f"input/{base}"
     media_uri = upload_file_to_s3(s3, mp3_path, settings.bucket, key)
 
+    # 3) Transcribe
     job_name, service = start_job(transcribe, media_uri, safe_base)
     job = wait_for_job(transcribe, job_name, service)
     if job.get("TranscriptionJobStatus") == "FAILED":
@@ -257,8 +302,9 @@ def transcribe_uploaded(local_path: str) -> Tuple[str, str, str, List[dict], flo
 
     transcript_url = job["Transcript"]["TranscriptFileUri"]
 
+    # 4) Download + format
     json_path = os.path.join(settings.output_dir, f"{safe_base}_{service}.json")
-    txt_path = os.path.join(settings.output_dir, f"{safe_base}_{service}.txt")
+    txt_path  = os.path.join(settings.output_dir, f"{safe_base}_{service}.txt")
 
     download_transcript(s3, transcript_url, json_path)
     with open(json_path, "r", encoding="utf-8") as f:
